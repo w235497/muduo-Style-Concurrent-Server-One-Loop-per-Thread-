@@ -11,7 +11,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <arpa/inet.h>
-
+#include <cerrno>
+#include <cstddef>
+#include <functional>
+#include <sys/epoll.h>
 
 #define MAX_LISTEN 1024
 #define BUFFER_DEFAULT_SIZE 1024
@@ -225,6 +228,44 @@ public:
         }
         return client_fd;
     }
+
+    //把本次收到的n个字节放进buf
+    ssize_t Recv(void* buf,std::size_t len,int flag = 0)
+    {
+        ssize_t n;
+        do
+        {
+            n = ::recv(_sockfd,buf,len,flag);//从_sockfd这个端口最多读len个数据到buf中
+        } while (n < 0 && errno == EINTR);
+        return n;
+    }
+
+    //用同一通信fd，把这n个字节发回
+    ssize_t Send(const void* buf,std::size_t len,int flag = 0)
+    {
+        ssize_t n;
+        do
+        {
+            //MSG_NOSIGNAL:当对端已经关闭连接时，不要让内核给本进程发 SIGPIPE
+            //SIGPIPE 默认动作 = 终止进程​
+            n = ::send(_sockfd,buf,len,flag | MSG_NOSIGNAL);//给sockfd这个端口从buf里面发送len的长度的数据，且如果对方关闭了就不发
+        }while(n < 0 && errno == EINTR);
+        return n;
+    }
+
+    //不阻塞接收数据，就是有数据就接收，没有也不会在这里阻塞，直接去执行别的
+    ssize_t NonBlockRecv(void* buf,std::size_t len)
+    {
+        //MSG_DONTWAIT:这一次调用接收数据有就去执行，没有也不会在这里阻塞，就直接去执行别的了
+        return Recv(buf,len,MSG_DONTWAIT);
+    }
+
+    //不阻塞发送数据，有数据就发送，没有也不会在这里阻塞，而是去执行别的
+    ssize_t NonBlockSend(const void* buf,std::size_t len)
+    {
+        return Send(buf,len,MSG_DONTWAIT);
+    }
+
     //关闭sockfd
     void Close()
     {
@@ -233,5 +274,119 @@ public:
             ::close(_sockfd);
             _sockfd = -1;
         }
+    }
+};
+
+
+//如何记住一个fd的两种事件
+class Channel
+{
+private:
+    using EventCallback = std::function<void()>;
+
+    int _fd;
+    std::uint32_t _events;//希望内核以后通知哪些事件
+    std::uint32_t _revents;//本轮收到了哪些就绪通知
+    EventCallback _read_callback;
+    EventCallback _write_callback;
+
+public:
+    explicit Channel(int fd)
+        :_fd(fd)//本次对应的fd
+        ,_events(0)
+        ,_revents(0)
+        {}
+
+    // 返回fd
+    int Fd()  const
+    {
+        return _fd;
+    }
+
+    std::uint32_t Events()  const
+    {
+        return _events;
+    }
+
+
+    //  查询关注列表
+    //看看有没有读权限
+    bool ReadAble() const
+    {
+        //EPOLLIN = 0001 关注读
+        //EPOLLOUT = 0100 关注写
+        return (_events & EPOLLIN) != 0;
+    }
+
+    //看看有没有写权限
+    bool WriteAble() const
+    {
+        return (_events & EPOLLOUT) != 0;
+    }
+
+    //EPOLLIN   = 0001    关注读
+    //EPOLLOUT  = 0100    关注写
+    //读和写都有 = 0101    十进制的 5
+
+    //打开一个方向，保留其他方向
+    void EnableRead()
+    {
+        _events |= EPOLLIN;//打开读位
+    }
+
+    //打开写位
+    void EnableWrite()
+    {
+        _events |= EPOLLOUT;//打开写位，原来的读位还在
+    }
+
+    //关闭一个方向，保留其他方向
+    //关闭读位
+    void DisableRead()
+    {
+        _events &= ~EPOLLIN; //关掉读位
+    }
+
+    //关掉写位
+    void DisableWrite()
+    {
+        _events &= ~EPOLLOUT;//关掉写位
+    }
+
+    //清空这个Channel的关注列表
+    void DisableAll()
+    {
+        _events = 0;
+    }
+
+    //做了多大的事情
+    void SetREvents(std::uint32_t events)
+    {
+        _revents = events;
+    }
+
+
+    //  记录把什么放进去了，保存可读时要执行的函数
+    void SetReadCallback(const EventCallback& cb)
+    {
+        _read_callback = cb;
+    }
+
+    //把fn保存到_write_callback，约定收到写通知时执行这段代码
+    void SetWriteCallback(const EventCallback& cb)
+    {
+        _write_callback = cb;
+    }
+
+    //查看报告，现在去做
+    void HandleEvent()
+    {
+        //EPOLLIN:表示当前fd可读，且_read_callback里面有函数
+        if ((_revents & EPOLLIN) != 0 && _read_callback)
+            _read_callback();
+
+        //EPOLLOUT这个 fd 能写的时候请通知我
+        if((_revents & EPOLLOUT) != 0 && _write_callback)
+            _write_callback();
     }
 };
