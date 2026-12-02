@@ -15,6 +15,8 @@
 #include <cstddef>
 #include <functional>
 #include <sys/epoll.h>
+#include <unordered_map>
+#include <cstdlib>
 
 #define MAX_LISTEN 1024
 #define BUFFER_DEFAULT_SIZE 1024
@@ -303,6 +305,7 @@ public:
         return _fd;
     }
 
+    // 让内核通知哪些事件
     std::uint32_t Events()  const
     {
         return _events;
@@ -388,5 +391,88 @@ public:
         //EPOLLOUT这个 fd 能写的时候请通知我
         if((_revents & EPOLLOUT) != 0 && _write_callback)
             _write_callback();
+    }
+};
+
+//poller：怎样从fd找到对应的Channel
+class Poller
+{
+private:
+    int _epfd;
+    std::unordered_map<int,Channel*> _channels;
+
+public:
+    //epoll_create1(EPOLL_CLOEXEC) = 「给我建一个 epoll 实例，
+    //并且别让它在 exec 时漏给子进程」；它返回的 fd 是「登记簿的编号」，不是你任何一条连接。
+    Poller():_epfd(::epoll_create1(EPOLL_CLOEXEC))//成功：epfd = 3（或 4、5…，内核分配的最小空闲 fd 号）
+    {
+        if(_epfd < 0)
+        {
+            std::perror("epoll_create1");
+            std::abort();
+        }
+    }
+
+    ~Poller()
+    {
+        ::close(_epfd);
+    }
+
+    Poller(const Poller&) = delete;
+    Poller& operator = (const Poller&) = delete;
+
+    //负责登记
+    //把这个 Channel 想监控的事件登记到 epoll，并记住这个 fd 对应哪个 Channel 对象
+    bool UpdateEvent(Channel* channel)
+    {
+        int fd = channel->Fd();
+
+        epoll_event interest{};
+        interest.data.fd = fd;
+        interest.events = channel->Events();
+
+        // 首次登记用 ADD，已登记的 fd 更新关注事件时用 MOD
+        int op = EPOLL_CTL_ADD;
+        if(_channels.count(fd) != 0)
+            op = EPOLL_CTL_MOD;
+
+        if (::epoll_ctl(_epfd, op, fd, &interest) < 0)
+            return false;
+
+        _channels[fd] = channel;
+        return true;
+    }
+
+    //Poller 停止监控这个 Channel 对应的 fd。
+    bool RemoveEvent(Channel* Channel)
+    {
+        int fd = Channel->Fd();
+
+        if(::epoll_ctl(_epfd,EPOLL_CTL_DEL,fd,nullptr) < 0)
+            return false;
+
+        _channels.erase(fd);
+        return true;
+    }
+
+    // 负责收报告、找对象
+    //我登记的这些连接里，这一轮谁有事件了
+    int Poll(std::vector<Channel*>* active, int timeout_ms)
+    {
+        active->clear();
+
+        epoll_event ready[16];
+
+        //等内核报告
+        int n = ::epoll_wait(_epfd, ready, 16, timeout_ms);
+
+        //每条报告处理一次
+        for(int i = 0; i < n;i++)
+        {
+            Channel* channel = _channels.at(ready[i].data.fd);
+            channel->SetREvents(ready[i].events);
+            active->push_back(channel);
+        }
+        return n;
     }
 };
