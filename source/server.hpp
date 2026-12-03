@@ -17,7 +17,8 @@
 #include <sys/epoll.h>
 #include <unordered_map>
 #include <cstdlib>
-
+#include <memory>
+#include <iostream>
 #define MAX_LISTEN 1024
 #define BUFFER_DEFAULT_SIZE 1024
 
@@ -170,13 +171,18 @@ public:
     }
 
     // 创建ipv4,tcp的sockfd
-    bool Create()
+    bool Create(bool nonblocking = false)
     {
         if(_sockfd != -1)
             return true;
 
         //ipv4 ,tcp接口 SOCK_STREAM：对应TCP有序传输
-        _sockfd = ::socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+        //_sockfd = ::socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+
+        int type = SOCK_STREAM;
+        if(nonblocking)
+            type |= SOCK_NONBLOCK;
+        _sockfd = ::socket(AF_INET,type,IPPROTO_TCP);
         if(_sockfd == -1)
         {
             std::perror("socket");
@@ -224,7 +230,8 @@ public:
     {
         //从监听队列里取出一个已建立的连接，并拿到一个专属于这个客户端的新fd
         int client_fd = ::accept(_sockfd,nullptr,nullptr);
-        if(client_fd < 0)
+        if(client_fd < 0 && errno != EINTR &&
+            errno != EAGAIN &&  errno != EWOULDBLOCK)
         {
             std::perror("accept");
         }
@@ -463,7 +470,7 @@ public:
 
         epoll_event ready[16];
 
-        //等内核报告
+        //等内核报告，如果最后一个参数是-1，那么没有内核事件就无限阻塞
         int n = ::epoll_wait(_epfd, ready, 16, timeout_ms);
 
         //每条报告处理一次
@@ -474,5 +481,308 @@ public:
             active->push_back(channel);
         }
         return n;
+    }
+};
+
+//就是事件循环。它让一个线程持续做这件事：等事件发生 → 让对应的 Channel 处理 → 回来继续等。
+class EventLoop
+{
+private:
+    Poller _poller;
+
+public:
+    //告诉内核谁要start,  要关注谁
+    bool UpdateEvent(Channel* channel)
+    {
+        return _poller.UpdateEvent(channel);
+    }
+
+    //取消关注哪个fd
+    bool RemoveEvent(Channel* channel)
+    {
+        return _poller.RemoveEvent(channel);
+    }
+
+    //让服务器持续做两件事：等就绪，等到了就发
+    void Start()
+    {
+        std::vector<Channel*> active;
+
+        while(true)
+        {
+            int n = _poller.Poll(&active,-1);
+            if(n < 0)
+            {
+                if(errno == EINTR)
+                    continue;
+
+                std::perror("epoll_wait");
+                return;
+            }
+
+            for(Channel* channel : active)
+            {
+                channel->HandleEvent();
+            }
+        }
+    }
+};
+
+
+//负责接收新客户端
+class Acceptor
+{
+private:
+    using AcceptCallback = std::function<void(int)>;
+
+    Socket _socket;//持有监听fd，负责监听和Accept()
+    EventLoop* _loop;//指向main已经创建的循环事件，用它登记和撤销监控
+    Channel _channel;//代表这个监听fd,保存可读时调用HandleRead()
+    AcceptCallback _accept_callback;//保存上层提供的函数，接到新fd后调用
+    bool _registered = false;
+
+    //_socket 准备成监听 socket
+    static int CreateServer(Socket& socket,std::uint16_t port)
+    {
+        if(!socket.Create(true) || !socket.Bind("127.0.0.1",port)
+            || !socket.Listen())
+            return -1;
+        return socket.Fd();
+    }
+
+    // 真正接走一个新连接
+    void HandleRead()
+    {
+        int fd = _socket.Accept();
+        if(fd < 0)
+            return;
+        if(_accept_callback)
+            _accept_callback(fd);
+        else
+            ::close(fd);
+    }
+
+public:
+    Acceptor(EventLoop* loop,std::uint16_t port)
+        :_loop(loop)
+        ,_channel(CreateServer(_socket,port))
+    {
+        _channel.SetReadCallback([this]()
+        {
+            HandleRead();
+        });
+    }
+
+    //告诉Accpetor，接到新连接后交给谁
+    void SetAcceptCallback(const AcceptCallback& cb)
+    {
+        _accept_callback = cb;
+    }
+
+    //把监听fd登记到事件循环
+    bool Listen()
+    {
+        if(_registered)
+            return true;
+        if(_channel.Fd() < 0 || !_accept_callback)
+            return false;
+
+        _channel.EnableRead();
+        _registered = _loop->UpdateEvent(&_channel);
+        return _registered;
+    }
+
+    ~Acceptor()
+    {
+        if(_registered)
+            _loop->RemoveEvent(&_channel);
+    }
+};
+
+
+class Connection; //声明该类
+//shared_ptr:共享智能指针，它让多个地方可以共同持有同一个对象。
+//只要还有一份 shared_ptr 持有它，对象就继续存在；最后一份释放时，对象会自动析构。
+using PtrConnection = std::shared_ptr<Connection>;
+
+//客户端连进来以后，谁负责把这条连接保留下来，记住fd，并且保存它没处理完的数据
+class Connection : public
+std::enable_shared_from_this<Connection>
+{
+private:
+    //收到数据时，把当前连接和它输入缓冲区一起交给业务函数
+    using MessageCallback = std::function<void(const PtrConnection&,Buffer*)>;
+    MessageCallback _message_callback;
+
+    std::uint64_t _conn_id;//保存我们自己的程序给这条连接分配的编号
+    EventLoop* _loop;//指向main创建的事件循环，登记和移除这个fd时都用它
+    Socket _socket;//接管这个客户端的通信fd，最后由它关闭fd
+    Channel _channel;//记住同一个通信fd，可读时调用这条连接的HandleRead()
+    Buffer _in_buffer;//输入缓冲区，存这个客户端发来、我们还没处理的字节
+    Buffer _out_buffer;//输出缓冲区，留给后面保存准备发给这个客户端的字节
+    bool _registered = false;//刚接入时还没登记到epoll，登记成功后才改为true
+    bool _peer_eof = false;//客户端是否已经发送结束，最后一批回包还可能需要发给它
+
+
+    //这条连接用完了：先让epoll停止监控，再关闭通信fd
+    void ReleaseSocket()
+    {
+        if(_registered)//只有登记过的Channel才需要移除
+        {
+            if(!_loop->RemoveEvent(&_channel))//趁fd还开着，用原来的fd撤销监控
+                std::perror("epoll_ctl DEL");//移除失败时，打印系统给出的原因
+            _registered = false;//下次再走到这里时，不会重复撤销监控
+        }
+        _socket.Close();//关闭fd并把Socket里的fd置为-1，重复调用Close()也是安全的
+    }
+
+    //这个客户端的通信fd可读了：把数据直接写到它自己的输入缓冲区
+    void HandleRead()
+    {
+        const std::size_t limit = 1024;//这一轮最多读1024个字节
+        _in_buffer.EnsureWriteSpace(limit);//先留出连续的写入空间，此时写下标还没有前进
+        ssize_t n = _socket.NonBlockRecv(_in_buffer.WritePosition(),limit);//从当前写下标开始存，n是实际读到的字节数或错误码-1
+
+        if(n > 0)//情况一：确实读到了数据
+        {
+            _in_buffer.MoveWriteOffset(static_cast<std::size_t>(n));//比如只读到3字节，写下标就只往后移3格
+            std::cout << "连接 " << Id() << " 本次读到 " << n
+                      << " 字节，缓冲区现有 " << _in_buffer.ReadAbleSize()
+                      << " 字节" << std::endl;//前面还没处理的字节也算在当前可读长度里
+
+            if(_message_callback)
+                _message_callback(shared_from_this(),&_in_buffer);//谁收到的，就把谁和它的数据传进去
+            return;//这一轮读完，回到EventLoop，其他就绪的连接也可以继续处理
+        }
+
+        if(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return;//情况二：这次暂时没字节可读，保留fd，继续等下次通知
+
+        //对端结束了发送，但仍可接收回显。输出还有字节时，留着fd继续写。
+        if(n == 0 && _out_buffer.ReadAbleSize() != 0)
+        {
+            _peer_eof = true;//记住这个EOF，最后一批字节发完后再关闭
+            _channel.DisableRead();//EOF会持续可读，这里停止等读，保留之前打开的写关注
+            UpdateInterest();//把新的关注项同步给epoll
+            return;
+        }
+
+        if(n < 0)//其他读取错误，EINTR已经在Socket::Recv里重试了
+            std::perror("recv");
+        ReleaseSocket();//读出错，或对端已结束发送且输出已空，可以关fd了
+    }
+
+    //把Channel里最新的读写关注同步给epoll
+    void UpdateInterest()
+    {
+        if(!_loop->UpdateEvent(&_channel))
+        {
+            std::perror("epoll_ctl MOD");
+            ReleaseSocket();//更新失败，这条连接无法继续按预期接收事件
+        }
+    }
+
+    // 内核报告这个通信fd可写，尝试发送当前连接积累的输出
+    void HandleWrite()
+    {
+        if (!_registered || !_channel.WriteAble())
+            return;  // 同一轮先执行的读回调，有可能已经关闭了连接
+
+        const auto pending = _out_buffer.ReadAbleSize();  // 当前排队等发送的字节数
+        const ssize_t n = _socket.NonBlockSend(_out_buffer.ReadPosition(), pending);
+
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return;  // 这次暂时发不出去，读游标留在原处，下轮重试
+
+        if (n <= 0)
+        {
+            if (n < 0)
+                std::perror("send");
+            ReleaseSocket();
+            return;
+        }
+
+        _out_buffer.MoveReadOffset(static_cast<std::size_t>(n));  // 只消费实际发送的n字节
+
+        if (_out_buffer.ReadAbleSize() != 0)
+            return;  // 还有数据，保留写关注
+
+        if (_peer_eof)
+        {
+            ReleaseSocket();  // 对端已结束发送，最后的回包也已交给内核
+            return;
+        }
+
+        _channel.DisableWrite();  // 队列已经空了，停止等可写
+        UpdateInterest();         // 保留读关注，继续等客户端的下一条消息
+    }
+public:
+    //用Accept()刚刚返回的通信fd构造一条连接，并记下可读时要执行的回调
+    Connection(EventLoop* loop,std::uint64_t conn_id,int sockfd)
+        :_conn_id(conn_id)//程序分配的编号，例如第一个客户端是1
+        ,_loop(loop)//以后用这个EventLoop监控这条连接
+        ,_socket(sockfd)//由Socket持有通信fd
+        ,_channel(sockfd)//Channel记住相同的fd，用来把事件分发给对应的回调
+    {
+        _channel.SetReadCallback([this]() { HandleRead(); });//this指当前连接，可读时用的就是它自己的_in_buffer
+        _channel.SetWriteCallback([this]() { HandleWrite(); });//通信fd可写时，从这条连接的输出缓冲区继续发
+    }
+
+    //把这条连接的通信fd登记给EventLoop，成功返回true
+    bool Established()
+    {
+        if(_registered)
+            return true;//之前已经登记成功了，直接沿用这次登记
+        if(_socket.Fd() < 0)//已经关闭的连接不能再拿原来的Channel去登记
+        {
+            errno = EBADF;//让调用方知道失败原因是fd无效
+            return false;
+        }
+        _channel.EnableRead();//先在Channel上记下：我关心读事件
+        _registered = _loop->UpdateEvent(&_channel);//再让Poller把这个fd和关注的事件登记到epoll
+        return _registered;//只有登记成功，接入回调才把连接放进表里
+    }
+
+    //对象销毁时也要收尾，避免Poller继续保存这个Channel的地址
+    ~Connection()
+    {
+        ReleaseSocket();//如果之前已因EOF关过fd，这里可以安全地再调用一次
+    }
+
+    //返回程序分配的连接编号
+    std::uint64_t Id() const
+    {
+        return _conn_id;//用这个编号做连接表的键
+    }
+
+    //返回通信fd
+    int Fd()
+    {
+        return _socket.Fd();//返回Socket当前持有的fd，关闭后是-1
+    }
+
+    //上层告诉这条链接：以后收到数据，就执行cb
+    void SetMessageCallback(const MessageCallback& cb)
+    {
+        _message_callback = cb;//先保存，等HandleRead读到时在调用
+    }
+
+    //把这次要发的len个字节，追加到当前连接字节的输出缓冲区
+    void Send(const char* data,std::size_t len)
+    {
+        if(len == 0 || _socket.Fd() < 0)
+            return;//空数据无需排队，已经关闭的fd也不能再登记写关注
+        _out_buffer.EnsureWriteSpace(len);//先准备连续的写入空间
+        std::copy_n(data,len,_out_buffer.WritePosition());//从data起复制len个字节
+        _out_buffer.MoveWriteOffset(len);//这len个字节现在可以取出来发送
+
+        std::cout << "连接 " << Id() << " 待发送 "
+                  << _out_buffer.ReadAbleSize() << " 字节" << std::endl;
+
+        if(!_channel.WriteAble())
+        {
+            _channel.EnableWrite();//告诉Channel：现在有数据等着发
+            UpdateInterest();//告诉内核:这个通信fd可写时请通知我
+        }
     }
 };
