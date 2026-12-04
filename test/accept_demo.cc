@@ -1,5 +1,7 @@
 #include "../source/server.hpp"
+#include <chrono>
 #include <iostream>
+#include <thread>
 
 
 void OnMessage(const PtrConnection& conn,Buffer* input)
@@ -32,12 +34,38 @@ int main()
         std::cout << "接入 id=" << conn->Id()
                   << " fd=" << conn->Fd()
                   << " 已保存=" << connections.size() << std::endl;//打印这条连接的编号、通信fd和表里现有的对象数
+
+        const auto id = conn->Id();//拿到本次编号
+
+        loop.RunInLoop([id]()
+        {
+            std::cout << "执行任务,连接 id =" << id << std::endl;
+        });
+
+        std::cout << "接入回调结束,连接id = " << id << std::endl;
     });
 
     if(!acceptor.Listen())//把监听fd也登记到同一个EventLoop
         return 1;//监听准备失败，结束程序
 
     std::cout << "等待客户端连接" << std::endl;//看到这句话就可以在另一个终端用nc连进来
-    loop.Start();//反复等就绪事件，让对应的Channel执行读回调
-    return 1;//当前Start()只在epoll_wait遇到无法重试的错误时返回
+
+    //main线程也是创建并运行这个EventLoop的线程
+    std::cout <<"EventLoop线程= " << std::this_thread::get_id()<<std::endl;
+
+    //先写好要提交的任务：执行时，打印真正执行它的线程编号
+    auto cb = []()
+    {
+        std::cout << "执行任务的线程 = "<< std::this_thread::get_id()<<std::endl;
+    };
+    std::thread worker([&loop,cb]()
+    {
+        //测试时稍微等一下，让主线程有时间进入Poll()
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::cout << "提交任务的线程 = " << std::this_thread::get_id() << std::endl;
+        loop.RunInLoop(cb);
+    });
+    loop.Start();
+    worker.join();//如果Start()返回，等worker结束后再离开main
+    return 1;
 }

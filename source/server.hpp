@@ -19,6 +19,9 @@
 #include <cstdlib>
 #include <memory>
 #include <iostream>
+#include <mutex>
+#include <thread>
+#include <sys/eventfd.h>
 #define MAX_LISTEN 1024
 #define BUFFER_DEFAULT_SIZE 1024
 
@@ -489,8 +492,66 @@ class EventLoop
 {
 private:
     Poller _poller;
+    using Functor = std::function<void()>;//给无参数、无返回值的函数起短名
 
+    std::vector<Functor> _tasks;//存已经提交、等待执行的任务
+    std::mutex _mutex; //互斥锁，保护上面的共享队列
+    std::thread::id _thread_id = std::this_thread::get_id(); // 记住创建这个loop的线程
+
+    int _event_fd;//用来通知EventLoop的fd
+    Channel _event_channel;//记住这个fd关注什么事件、可读时调用谁
+
+    //eventfd可读时，把内核里累计的计数器取出来
+    void ReadEventfd()
+    {
+        std::uint64_t count = 0;
+        ssize_t n;
+        do
+        {
+            n = ::read(_event_fd,&count,sizeof(count));
+        } while (n < 0 && errno == EINTR);
+
+        if(n < 0 && errno == EAGAIN)
+            return;//此时计数已经是0，本轮结束
+
+        if(n < 0)
+        {
+            std::perror("read eventfd");
+            std::abort();
+        }
+        std::cout << "eventfd 读到 " << count << std::endl;
+
+    }
 public:
+    EventLoop()
+        :_event_fd(::eventfd(0,EFD_NONBLOCK | EFD_CLOEXEC))//让Linux创建一个初值为0的通知计数器，然后把内核返回的文件描述符保存到 _event_fd。
+        ,_event_channel(_event_fd)
+    {
+        if(_event_fd < 0)
+        {
+            std::perror("eventfd");
+            std::abort();
+        }
+        _event_channel.SetReadCallback([this]()
+        {
+            ReadEventfd();
+        });
+
+        _event_channel.EnableRead();//先在channel里记下要关注可读
+        if(!UpdateEvent(&_event_channel))//在通过poll登记到epoll
+        {
+            std::perror("epoll_ctl ADD eventfd");
+            std::abort();
+        }
+    }
+
+    ~EventLoop()
+    {
+        RemoveEvent(&_event_channel);//fd还有效时，先撤销监控
+        ::close(_event_fd);//再归还fd
+    }
+
+
     //告诉内核谁要start,  要关注谁
     bool UpdateEvent(Channel* channel)
     {
@@ -524,8 +585,74 @@ public:
             {
                 channel->HandleEvent();
             }
+            RunAllTask();//本轮Channel全处理完，再执行排好的任务
         }
     }
+
+    //提交一个任务，函数先保存起来，调用者可以继续往下走
+    void QueueInLoop(const Functor& cb)
+    {
+        {
+            //std::unique_lock 是 std::mutex 的 RAII 包装器（<mutex>）：构造时加锁、析构时自动解锁
+            std::unique_lock<std::mutex> lock(_mutex);//操作共享队列前先加锁
+            _tasks.push_back(cb);//把这份任务存到队尾
+        } //离开这个作用域，先解锁
+        WeakUpEventFd();//再通知EventLoop处理已入队的任务
+    }
+
+    //判断现在执行这行代码的线程，是不是创建这个loop的线程
+    bool IsInLoop()const
+    {
+        return _thread_id == std::this_thread::get_id();
+    }
+
+    //让这份任务再当前EventLoop所属的线程里执行
+    void RunInLoop(const Functor& cb)
+    {
+        if(IsInLoop())
+        {
+            cb(); //已经在loop线程，直接执行传进来的函数
+            return; //函数已经执行完，结束本次RunInLoop调用
+        }
+
+        QueueInLoop(cb);//其他线程调用，把任务交给loop稍后执行
+    }
+
+    //取走本轮已经排好的任务，逐个执行
+    void RunAllTask()
+    {
+        std::vector<Functor> local; //本轮由当前线程执行的任务
+
+        {
+            std::unique_lock<std::mutex> lock(_mutex);
+            _tasks.swap(local);//整批取走，共享队列变空
+        }//执行任务前解锁
+
+        for(auto& task : local)
+        {
+            task();   //到这一行才真正执行函数体
+        }
+    }
+
+    //往eventfd写入1，让监听它的EventLoop收到可读通知
+    void WeakUpEventFd()
+    {
+        const std::uint64_t one = 1;
+        ssize_t n;
+
+        do
+        {
+            n = ::write(_event_fd,&one,sizeof(one));
+        } while (n < 0 && errno == EINTR);//被信号打断就重试
+
+        if(n < 0 && errno != EAGAIN)
+        {
+            std::perror("write eventfd");
+            std::abort();
+        }
+    }
+
+
 };
 
 
